@@ -1,0 +1,107 @@
+# dependabot-automation.conf.example
+#
+# Copy this file to dependabot-automation.conf and fill in your values.
+# The script sources this file as bash, so standard bash syntax applies.
+#
+# Override the config path at runtime:
+#   DEPENDABOT_AUTOMATION_CONFIG=/path/to/custom.conf ./dependabot-automation.sh
+
+# ---------------------------------------------------------------------------
+# REPOSITORIES (required)
+#
+# Bash array of GitHub repository URLs to monitor.
+# Only https://github.com/owner/repo format is accepted.
+# ---------------------------------------------------------------------------
+REPOSITORIES=(
+  "https://github.com/my-org/backend-api"
+  "https://github.com/my-org/frontend-app"
+  "https://github.com/my-org/shared-infra"
+)
+
+# ---------------------------------------------------------------------------
+# ALLOWED_BOT_USERS (required)
+#
+# Bash array of GitHub logins whose PRs are eligible for automation.
+# The script normalises app/<name> and <name>[bot] forms automatically,
+# so you only need to list the base name (e.g. "dependabot" covers
+# "dependabot[bot]" and "app/dependabot").
+# ---------------------------------------------------------------------------
+ALLOWED_BOT_USERS=(
+  "dependabot"
+  "github-actions"
+)
+
+# ---------------------------------------------------------------------------
+# MAX_OPEN_PRS_PER_RUN (required)
+#
+# Maximum number of PRs to process per script invocation.
+# At most one PR per repository is processed per run; this setting caps
+# the total across all repositories.
+# Recommended: 5–10 for small organisations; increase for larger fleets.
+# ---------------------------------------------------------------------------
+MAX_OPEN_PRS_PER_RUN=5
+
+# ---------------------------------------------------------------------------
+# MAX_FAILED_CHECK_RERUNS (required)
+#
+# How many times a failed GitHub Actions workflow run may be retried
+# automatically before the PR is abandoned and left for manual review.
+# Set to 1 to retry once; set higher for flaky CI environments.
+# ---------------------------------------------------------------------------
+MAX_FAILED_CHECK_RERUNS=3
+
+# ---------------------------------------------------------------------------
+# CHECK_POLL_INTERVAL_MINUTES (required)
+#
+# Legacy setting retained for backwards compatibility.
+# Active check polling is now controlled by ACTIVE_CHECK_POLL_SECONDS.
+# Must be a positive integer; any value ≥ 1 is valid.
+# ---------------------------------------------------------------------------
+CHECK_POLL_INTERVAL_MINUTES=5
+
+# ---------------------------------------------------------------------------
+# AUTO_APPROVE (required)
+#
+# When true, the script approves a PR that is in "blocked" state due to
+# review requirements, using the currently authenticated gh session.
+# Ensure the gh token belongs to an account with write access to the repos.
+# Set to false to require a human approval before merging.
+# ---------------------------------------------------------------------------
+AUTO_APPROVE=true
+
+# ---------------------------------------------------------------------------
+# AUTO_MERGE (required)
+#
+# When true, merges the PR once all checks pass and the repository merge
+# policy allows it.
+# Set to false to run the script in dry-run/observe mode: it will process
+# and log PR states without actually merging anything.
+# ---------------------------------------------------------------------------
+AUTO_MERGE=true
+
+# ---------------------------------------------------------------------------
+# MERGE_STRATEGY (required)
+#
+# Preferred merge method. Accepted values: rebase | squash | merge
+# If the repository does not allow the configured strategy, the script
+# falls back to one of the remaining enabled strategies.
+# ---------------------------------------------------------------------------
+MERGE_STRATEGY="rebase"
+
+# ---------------------------------------------------------------------------
+# ACTIVE_CHECK_POLL_SECONDS (optional, default: 30)
+#
+# How often (in seconds) to re-query check statuses while runs are still
+# in a pending or in-progress state.
+# Lower values reduce merge latency; higher values reduce API request volume.
+# ---------------------------------------------------------------------------
+# ACTIVE_CHECK_POLL_SECONDS=30
+
+# ---------------------------------------------------------------------------
+# POST_RERUN_POLL_SECONDS (optional, default: 15)
+#
+# How long to wait (in seconds) after triggering a failed-workflow rerun
+# before polling check statuses again.
+# GitHub needs a moment to register the new run before it appears in the API.
+# ---------------------------------------------------------------------------
+# POST_RERUN_POLL_SECONDS=15
