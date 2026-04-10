@@ -1,1 +1,3 @@
 dependabot-automation.conf
+.venv/
+__pycache__/

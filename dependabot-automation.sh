@@ -18,6 +18,7 @@ POST_RERUN_POLL_SECONDS=15
 RATE_LIMIT_RETRY_SECONDS=60
 APPROVE_COMMENT="Automatically approved by dependabot-automation"
 RUN_ID=""
+AI_BRIDGE_SCRIPT="${SCRIPT_DIR}/ai_bridge.py"
 
 log() {
   local level="$1"
@@ -121,6 +122,21 @@ load_config() {
 
   if [[ -n "${AUDIT_LOG_FILE:-}" ]]; then
     touch "$AUDIT_LOG_FILE" 2>/dev/null || die "Cannot write to AUDIT_LOG_FILE: $AUDIT_LOG_FILE"
+  fi
+
+  case "${AI_ENABLED:-false}" in
+    true|false) ;;
+    *) die "AI_ENABLED must be true or false" ;;
+  esac
+
+  if [[ "${AI_ENABLED:-false}" == "true" ]]; then
+    [[ -f "$AI_BRIDGE_SCRIPT" ]] \
+      || die "AI_ENABLED=true but AI bridge not found: $AI_BRIDGE_SCRIPT (set AI_BRIDGE_SCRIPT to override)"
+    command -v uv >/dev/null 2>&1 \
+      || die "AI_ENABLED=true but uv not found in PATH — install with: brew install uv"
+    local ollama_host="${OLLAMA_HOST:-http://localhost:11434}"
+    curl -sf --max-time 3 "$ollama_host/api/version" >/dev/null 2>&1 \
+      || die "AI_ENABLED=true but Ollama is not reachable at $ollama_host — run: ollama serve"
   fi
 
   case "${AUTO_APPROVE:-}" in
@@ -283,6 +299,63 @@ _write_audit_entry() {
     >> "$AUDIT_LOG_FILE"
 }
 
+run_ai_bridge() {
+  local subcommand="$1"
+  shift
+  uv run "$AI_BRIDGE_SCRIPT" "$subcommand" "$@"
+}
+
+# Build risk-classification context from the current PR JSON and pipe it into
+# the bridge.  Returns JSON: {risk_level, should_auto_merge, reason}.
+classify_pr_risk() {
+  local repo="$1"
+  local pr_json="$2"
+
+  jq -cn \
+    --arg repo "$repo" \
+    --argjson pr "$pr_json" \
+    '{
+      repo:        $repo,
+      pr_title:    $pr.title,
+      pr_body:     (($pr.body // "")[:4000]),
+      package:     (($pr.title | capture("Bump (?<p>[^ ]+) from")?) // {p:""} | .p),
+      old_version: (($pr.title | capture("from (?<v>[^ ]+) to")?)   // {v:""} | .v),
+      new_version: (($pr.title | capture(" to (?<v>[^ ]+)")?)        // {v:""} | .v)
+    }' \
+  | run_ai_bridge classify-risk
+}
+
+# Fetch the last 100 lines of the first failed workflow log and pipe them into
+# the bridge.  Returns JSON: {failure_type, recommendation, reason}.
+triage_pr_ci_failure() {
+  local repo="$1"
+  local pr_number="$2"
+  local pr_title="$3"
+  local retry_attempts="$4"
+  local workflow_runs_json="$5"
+
+  local first_failed_run_id log_tail=""
+  first_failed_run_id="$(jq -r '
+    .workflow_runs[]
+    | select(.status == "completed")
+    | select(.conclusion | IN("failure","timed_out","action_required","cancelled","startup_failure","stale"))
+    | .id
+  ' <<<"$workflow_runs_json" | head -1)"
+
+  if [[ -n "$first_failed_run_id" ]]; then
+    log_tail="$(run_gh gh run view "$first_failed_run_id" --repo "$repo" --log-failed 2>/dev/null \
+      | tail -100)" || log_tail=""
+  fi
+
+  jq -cn \
+    --arg repo          "$repo" \
+    --arg pr_title      "$pr_title" \
+    --argjson retry     "$retry_attempts" \
+    --arg log_tail      "$log_tail" \
+    '{repo:$repo, pr_title:$pr_title, retry_attempts:$retry, log_tail:$log_tail}' \
+  | run_ai_bridge triage-failure
+}
+
 list_candidate_prs() {
   local allowed_bots_json="$1"
   local repo_url repo
@@ -294,7 +367,7 @@ list_candidate_prs() {
     verify_repository_access "$repo"
 
     log INFO "Listing open PRs for $repo"
-    if ! pr_json="$(run_gh gh pr list --repo "$repo" --state open --limit 100 --json number,title,url,updatedAt,isDraft,author)"; then
+    if ! pr_json="$(run_gh gh pr list --repo "$repo" --state open --limit 100 --json number,title,url,updatedAt,isDraft,author,body)"; then
       return 1
     fi
 
@@ -308,7 +381,12 @@ list_candidate_prs() {
           | ($bots | index($login)) != null
             or ($bots | index(($login | sub("^app/"; "") | sub("\\[bot\\]$"; "")))) != null
         )
-      | [ $repo, (.number | tostring), .author.login, .updatedAt, .url, (.title | gsub("[\t\n\r]"; " ")) ]
+      | ((.title + " " + (.body // ""))
+          | test("CVE-[0-9]{4}-[0-9]+|GHSA-[a-z0-9-]+|security advisory|security vulnerability|security fix"; "i")
+        ) as $is_security
+      | [ $repo, (.number | tostring), .author.login, .updatedAt, .url,
+          (.title | gsub("[\t\n\r]"; " ")),
+          (if $is_security then "0" else "1" end) ]
       | @tsv
     ' <<<"$pr_json")"
 
@@ -325,7 +403,7 @@ list_candidate_prs() {
   fi
 
   local all_sorted deduped total_count deduped_count final_candidates final_count dropped_by_dedup dropped_by_limit
-  all_sorted="$(printf '%s\n' "${lines[@]}" | sort -t $'\t' -k4,4)"
+  all_sorted="$(printf '%s\n' "${lines[@]}" | sort -t $'\t' -k7,7 -k4,4)"
   deduped="$(awk -F $'\t' '!seen[$1]++' <<<"$all_sorted")"
   total_count="$(awk 'NF {c++} END {print c+0}' <<<"$all_sorted")"
   deduped_count="$(awk 'NF {c++} END {print c+0}' <<<"$deduped")"
@@ -658,6 +736,7 @@ process_pr() {
   local rebase_attempted=false
   local approval_attempted=false
   local pr_json author_login title head_sha mergeable_state workflow_runs_json check_runs_json status_json failed_action_count
+  local risk_json risk_level risk_reason should_merge triage_json triage_recommendation triage_reason
 
   log INFO "Starting PR processing for $repo PR #$pr_number ($pr_url)"
 
@@ -712,6 +791,32 @@ process_pr() {
     failed_action_count="$(failed_actions_run_ids "$workflow_runs_json" | awk 'NF {count += 1} END {print count + 0}')"
     if [[ "$failed_action_count" -gt 0 ]]; then
       if (( rerun_attempts >= MAX_FAILED_CHECK_RERUNS )); then
+        if [[ "${AI_ENABLED:-false}" == "true" && "${AI_FAILURE_TRIAGE:-true}" == "true" ]]; then
+          log INFO "Consulting AI failure triage for $repo PR #$pr_number after $rerun_attempts rerun(s)"
+          if triage_json="$(triage_pr_ci_failure "$repo" "$pr_number" "$title" "$rerun_attempts" "$workflow_runs_json" 2>/dev/null)"; then
+            triage_recommendation="$(jq -r '.recommendation' <<<"$triage_json")"
+            triage_reason="$(jq -r '.reason' <<<"$triage_json")"
+            log INFO "AI triage for $repo PR #$pr_number: $(jq -r '.failure_type' <<<"$triage_json") → $triage_recommendation: $triage_reason"
+            case "$triage_recommendation" in
+              retry)
+                log WARN "AI triage: authorising one additional retry for $repo PR #$pr_number"
+                rerun_failed_workflows "$repo" "$workflow_runs_json"
+                sleep "$POST_RERUN_POLL_SECONDS"
+                continue
+                ;;
+              skip)
+                log WARN "AI triage: infrastructure issue detected for $repo PR #$pr_number; skipping this run"
+                return 0
+                ;;
+              escalate)
+                run_gh gh pr comment "$pr_number" --repo "$repo" \
+                  --body "CI failure needs human attention: $triage_reason" >/dev/null || true
+                ;;
+            esac
+          else
+            log WARN "AI failure triage unavailable for $repo PR #$pr_number; using default behaviour"
+          fi
+        fi
         log ERROR "Reached rerun limit ($MAX_FAILED_CHECK_RERUNS) for $repo PR #$pr_number"
         return 1
       fi
@@ -731,6 +836,23 @@ process_pr() {
     case "$mergeable_state" in
       clean|has_hooks|unstable)
         if [[ "$AUTO_MERGE" == "true" ]]; then
+          if [[ "${AI_ENABLED:-false}" == "true" && "${AI_RISK_CLASSIFY:-true}" == "true" ]]; then
+            log INFO "Consulting AI risk classification for $repo PR #$pr_number"
+            if risk_json="$(classify_pr_risk "$repo" "$pr_json" 2>/dev/null)"; then
+              risk_level="$(jq -r '.risk_level'       <<<"$risk_json")"
+              risk_reason="$(jq -r '.reason'          <<<"$risk_json")"
+              should_merge="$(jq -r '.should_auto_merge' <<<"$risk_json")"
+              log INFO "AI risk for $repo PR #$pr_number: $risk_level — $risk_reason"
+              if [[ "$should_merge" == "false" ]]; then
+                run_gh gh pr comment "$pr_number" --repo "$repo" \
+                  --body "Auto-merge skipped — AI risk assessment: **$risk_level**. $risk_reason" >/dev/null || true
+                log WARN "AI blocked auto-merge for $repo PR #$pr_number (risk=$risk_level)"
+                return 0
+              fi
+            else
+              log WARN "AI risk classification failed for $repo PR #$pr_number; proceeding with merge"
+            fi
+          fi
           merge_pr "$repo" "$pr_number" "$head_sha"
           log INFO "Merged $repo PR #$pr_number successfully"
         else
@@ -794,12 +916,12 @@ main() {
     return 0
   fi
 
-  local repo_name pr_number pr_author updated_at pr_url pr_title processed_count=0 failed_count=0 job_count=0
+  local repo_name pr_number pr_author updated_at pr_url pr_title _security_priority processed_count=0 failed_count=0 job_count=0
   local -a job_pids=() job_labels=()
 
   log INFO "Starting parallel processing for up to $MAX_OPEN_PRS_PER_RUN repository-scoped PR job(s)"
 
-  while IFS=$'\t' read -r repo_name pr_number pr_author updated_at pr_url pr_title; do
+  while IFS=$'\t' read -r repo_name pr_number pr_author updated_at pr_url pr_title _security_priority; do
     [[ -n "$repo_name" ]] || continue
     process_pr_job "$repo_name" "$pr_number" "$pr_author" "$updated_at" "$pr_url" "$pr_title" &
     job_pids+=("$!")

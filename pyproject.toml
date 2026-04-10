@@ -1,0 +1,14 @@
+[project]
+name = "dependabot-automation"
+version = "0.1.0"
+description = "AI-assisted automation for Dependabot pull requests across multiple GitHub repositories"
+requires-python = ">=3.11"
+dependencies = [
+    "ollama>=0.6.1",
+    "pydantic>=2.12.5",
+]
+
+[tool.uv]
+# Keep the virtual environment inside the project directory.
+# The .venv folder is gitignored.
+managed = true

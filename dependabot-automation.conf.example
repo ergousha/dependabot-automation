@@ -80,6 +80,53 @@ AUTO_MERGE=true
 MERGE_STRATEGY="rebase"
 
 # ---------------------------------------------------------------------------
+# AI FEATURES (all optional — AI is disabled by default)
+#
+# Set AI_ENABLED=true to activate Claude-powered decisions at three points:
+#
+#   1. Risk classification — before every auto-merge, Claude reads the PR title
+#      and Dependabot-generated release notes and rates the update as low /
+#      medium / high risk.  A high-risk PR is skipped (a comment is posted on
+#      the PR explaining why) rather than merged blindly.
+#
+#   2. CI failure triage — when the retry limit is reached for a failed GitHub
+#      Actions run, Claude reads the last 100 lines of the failing step and
+#      classifies the failure as flaky / regression / infrastructure.
+#      Flaky → one extra retry.  Regression → comment posted, PR abandoned.
+#      Infrastructure → skipped silently; the next scheduled run will retry.
+#
+#   3. Security prioritisation — the PR listing phase checks titles and PR
+#      bodies for CVE IDs, GHSA IDs, and security-related keywords using a
+#      fast regex (no LLM cost); matching PRs are sorted to the front of the
+#      queue so they are processed before routine dependency bumps.
+#
+# Prerequisites when AI_ENABLED=true:
+#   - uv in PATH       (brew install uv)
+#   - Ollama running   (brew install ollama && ollama serve)
+#   - Model pulled     (ollama pull gemma4:e2b)
+#   - ai_bridge.py present next to this script (or set AI_BRIDGE_SCRIPT)
+#
+# uv manages Python and packages automatically on first run — no pip needed.
+# All inference is local; no API key or internet access required at runtime.
+# ---------------------------------------------------------------------------
+# AI_ENABLED=false
+
+# Path to ai_bridge.py.  Defaults to the same directory as the script.
+# Override if you install the bridge to a shared location.
+# AI_BRIDGE_SCRIPT="/opt/dependabot-automation/ai_bridge.py"
+
+# Ollama server URL.  Defaults to the standard local address.
+# Override if Ollama runs on a different host or port.
+# OLLAMA_HOST="http://localhost:11434"
+
+# Ollama model to use for AI decisions.
+# OLLAMA_MODEL="gemma4:e2b"
+
+# Set to false to disable individual AI features while keeping AI_ENABLED=true.
+# AI_RISK_CLASSIFY=true
+# AI_FAILURE_TRIAGE=true
+
+# ---------------------------------------------------------------------------
 # AUDIT_LOG_FILE (optional, default: disabled)
 #
 # Absolute path to a file where each processed PR is recorded as a JSONL entry
