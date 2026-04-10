@@ -51,15 +51,6 @@ MAX_OPEN_PRS_PER_RUN=5
 MAX_FAILED_CHECK_RERUNS=3
 
 # ---------------------------------------------------------------------------
-# CHECK_POLL_INTERVAL_MINUTES (required)
-#
-# Legacy setting retained for backwards compatibility.
-# Active check polling is now controlled by ACTIVE_CHECK_POLL_SECONDS.
-# Must be a positive integer; any value ≥ 1 is valid.
-# ---------------------------------------------------------------------------
-CHECK_POLL_INTERVAL_MINUTES=5
-
-# ---------------------------------------------------------------------------
 # AUTO_APPROVE (required)
 #
 # When true, the script approves a PR that is in "blocked" state due to
@@ -87,6 +78,25 @@ AUTO_MERGE=true
 # falls back to one of the remaining enabled strategies.
 # ---------------------------------------------------------------------------
 MERGE_STRATEGY="rebase"
+
+# ---------------------------------------------------------------------------
+# AUDIT_LOG_FILE (optional, default: disabled)
+#
+# Absolute path to a file where each processed PR is recorded as a JSONL entry
+# (one JSON object per line). The file is created if it does not exist.
+# Each entry contains: timestamp, run_id, repo, pr number, author, outcome,
+# and duration_seconds. Outcomes: success | failed | lock_skipped.
+# Leave unset or empty to disable audit logging entirely.
+# ---------------------------------------------------------------------------
+# AUDIT_LOG_FILE="/var/log/dependabot-automation-audit.jsonl"
+
+# ---------------------------------------------------------------------------
+# APPROVE_COMMENT (optional, default: "Automatically approved by dependabot-automation")
+#
+# Body text posted with the automatic review approval when AUTO_APPROVE=true
+# and a PR is in "blocked" state due to review requirements.
+# ---------------------------------------------------------------------------
+# APPROVE_COMMENT="Automatically approved by dependabot-automation"
 
 # ---------------------------------------------------------------------------
 # ACTIVE_CHECK_POLL_SECONDS (optional, default: 30)

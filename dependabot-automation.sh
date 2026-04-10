@@ -15,6 +15,9 @@ GH_RETRY_ATTEMPTS=3
 GH_RETRY_DELAY_SECONDS=5
 ACTIVE_CHECK_POLL_SECONDS=30
 POST_RERUN_POLL_SECONDS=15
+RATE_LIMIT_RETRY_SECONDS=60
+APPROVE_COMMENT="Automatically approved by dependabot-automation"
+RUN_ID=""
 
 log() {
   local level="$1"
@@ -106,7 +109,6 @@ load_config() {
   (( ${#ALLOWED_BOT_USERS[@]} > 0 )) || die "ALLOWED_BOT_USERS must contain at least one login"
 
   is_positive_integer "${MAX_FAILED_CHECK_RERUNS:-}" || die "MAX_FAILED_CHECK_RERUNS must be a positive integer"
-  is_positive_integer "${CHECK_POLL_INTERVAL_MINUTES:-}" || die "CHECK_POLL_INTERVAL_MINUTES must be a positive integer"
   is_positive_integer "${MAX_OPEN_PRS_PER_RUN:-}" || die "MAX_OPEN_PRS_PER_RUN must be a positive integer"
 
   if [[ -n "${ACTIVE_CHECK_POLL_SECONDS:-}" ]]; then
@@ -115,6 +117,10 @@ load_config() {
 
   if [[ -n "${POST_RERUN_POLL_SECONDS:-}" ]]; then
     is_positive_integer "$POST_RERUN_POLL_SECONDS" || die "POST_RERUN_POLL_SECONDS must be a positive integer"
+  fi
+
+  if [[ -n "${AUDIT_LOG_FILE:-}" ]]; then
+    touch "$AUDIT_LOG_FILE" 2>/dev/null || die "Cannot write to AUDIT_LOG_FILE: $AUDIT_LOG_FILE"
   fi
 
   case "${AUTO_APPROVE:-}" in
@@ -165,6 +171,13 @@ is_transient_github_cli_error() {
     || "$error_text" == *"no such host"* ]]
 }
 
+is_rate_limit_error() {
+  local error_text="${1,,}"
+  [[ "$error_text" == *"api rate limit exceeded"* \
+    || "$error_text" == *"rate limit exceeded"* \
+    || "$error_text" == *"secondary rate limit"* ]]
+}
+
 log_github_cli_troubleshooting() {
   local error_output="$1"
   local error_text
@@ -212,6 +225,14 @@ run_gh() {
       return 0
     fi
 
+    if (( attempt < GH_RETRY_ATTEMPTS )) && is_rate_limit_error "$output"; then
+      log WARN "GitHub API rate limit hit (attempt $attempt/$GH_RETRY_ATTEMPTS): $command_text"
+      log WARN "Sleeping ${RATE_LIMIT_RETRY_SECONDS}s before retry"
+      attempt=$((attempt + 1))
+      sleep "$RATE_LIMIT_RETRY_SECONDS"
+      continue
+    fi
+
     if (( attempt < GH_RETRY_ATTEMPTS )) && is_transient_github_cli_error "$output"; then
       log WARN "GitHub CLI command failed (attempt $attempt/$GH_RETRY_ATTEMPTS): $command_text"
       printf '%s\n' "$output" >&2
@@ -251,6 +272,15 @@ release_repo_lock() {
   lock_dir="$(repo_lock_dir "$repo")"
 
   rm -rf -- "$lock_dir"
+}
+
+_write_audit_entry() {
+  [[ -z "${AUDIT_LOG_FILE:-}" ]] && return 0
+  local repo="$1" pr_number="$2" author="$3" outcome="$4" duration_seconds="$5"
+  # Append is atomic for lines well under PIPE_BUF; safe for concurrent subshells.
+  printf '{"timestamp":"%s","run_id":"%s","repo":"%s","pr":%s,"author":"%s","outcome":"%s","duration_seconds":%s}\n' \
+    "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$RUN_ID" "$repo" "$pr_number" "$author" "$outcome" "$duration_seconds" \
+    >> "$AUDIT_LOG_FILE"
 }
 
 list_candidate_prs() {
@@ -294,7 +324,24 @@ list_candidate_prs() {
     return 0
   fi
 
-  printf '%s\n' "${lines[@]}" | sort -t $'\t' -k4,4 | awk -F $'\t' '!seen[$1]++' | head -n "$MAX_OPEN_PRS_PER_RUN"
+  local all_sorted deduped total_count deduped_count final_candidates final_count dropped_by_dedup dropped_by_limit
+  all_sorted="$(printf '%s\n' "${lines[@]}" | sort -t $'\t' -k4,4)"
+  deduped="$(awk -F $'\t' '!seen[$1]++' <<<"$all_sorted")"
+  total_count="$(awk 'NF {c++} END {print c+0}' <<<"$all_sorted")"
+  deduped_count="$(awk 'NF {c++} END {print c+0}' <<<"$deduped")"
+  dropped_by_dedup=$(( total_count - deduped_count ))
+  if (( dropped_by_dedup > 0 )); then
+    log INFO "Dropped $dropped_by_dedup eligible PR(s): only the most recently updated PR per repository is selected"
+  fi
+
+  final_candidates="$(head -n "$MAX_OPEN_PRS_PER_RUN" <<<"$deduped")"
+  final_count="$(awk 'NF {c++} END {print c+0}' <<<"$final_candidates")"
+  dropped_by_limit=$(( deduped_count - final_count ))
+  if (( dropped_by_limit > 0 )); then
+    log INFO "Dropped $dropped_by_limit eligible PR(s): MAX_OPEN_PRS_PER_RUN=$MAX_OPEN_PRS_PER_RUN cap reached"
+  fi
+
+  printf '%s\n' "$final_candidates"
 }
 
 process_pr_job() {
@@ -303,16 +350,30 @@ process_pr_job() {
   local pr_author="$3"
   local updated_at="$4"
   local pr_url="$5"
+  local pr_title="$6"
+  local start_epoch outcome duration
+
+  start_epoch="$(date +%s)"
 
   if ! acquire_repo_lock "$repo_name"; then
     log WARN "Skipping $repo_name PR #$pr_number because another PR from the same repository is already being processed"
+    _write_audit_entry "$repo_name" "$pr_number" "$pr_author" "lock_skipped" 0
     return 0
   fi
 
   trap 'release_repo_lock "$repo_name"' RETURN
 
-  log INFO "Selected candidate $repo_name PR #$pr_number by $pr_author updated at $updated_at"
-  process_pr "$repo_name" "$pr_number" "$pr_url"
+  log INFO "Selected candidate $repo_name PR #$pr_number by $pr_author: ${pr_title}"
+  if process_pr "$repo_name" "$pr_number" "$pr_url"; then
+    outcome="success"
+  else
+    outcome="failed"
+  fi
+
+  duration=$(( $(date +%s) - start_epoch ))
+  _write_audit_entry "$repo_name" "$pr_number" "$pr_author" "$outcome" "$duration"
+
+  [[ "$outcome" == "success" ]]
 }
 
 fetch_pr_json() {
@@ -585,7 +646,7 @@ approve_pr() {
   local pr_number="$2"
 
   log INFO "Submitting approval for $repo PR #$pr_number"
-  run_gh gh pr review "$pr_number" --repo "$repo" --approve --body "Thank you Bot!" >/dev/null
+  run_gh gh pr review "$pr_number" --repo "$repo" --approve --body "$APPROVE_COMMENT" >/dev/null
 }
 
 process_pr() {
@@ -715,6 +776,7 @@ main() {
   require_command jq
 
   load_config
+  RUN_ID="$(date -u '+%Y%m%dT%H%M%SZ')-$$"
   WORK_ROOT="$(mktemp -d)"
 
   local allowed_bots_json
@@ -732,14 +794,14 @@ main() {
     return 0
   fi
 
-  local repo_name pr_number pr_author updated_at pr_url title processed_count=0 failed_count=0 job_count=0
+  local repo_name pr_number pr_author updated_at pr_url pr_title processed_count=0 failed_count=0 job_count=0
   local -a job_pids=() job_labels=()
 
   log INFO "Starting parallel processing for up to $MAX_OPEN_PRS_PER_RUN repository-scoped PR job(s)"
 
-  while IFS=$'\t' read -r repo_name pr_number pr_author updated_at pr_url title; do
+  while IFS=$'\t' read -r repo_name pr_number pr_author updated_at pr_url pr_title; do
     [[ -n "$repo_name" ]] || continue
-    process_pr_job "$repo_name" "$pr_number" "$pr_author" "$updated_at" "$pr_url" &
+    process_pr_job "$repo_name" "$pr_number" "$pr_author" "$updated_at" "$pr_url" "$pr_title" &
     job_pids+=("$!")
     job_labels+=("$repo_name PR #$pr_number")
     job_count=$((job_count + 1))

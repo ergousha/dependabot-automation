@@ -41,10 +41,11 @@ See `dependabot-automation.conf.example` for a fully annotated template.
 | `ALLOWED_BOT_USERS` | *(required)* | Bash array of GitHub logins that may trigger automation. Accepts plain logins as well as `app/<name>` or `<name>[bot]` forms. |
 | `MAX_OPEN_PRS_PER_RUN` | *(required)* | Maximum number of PRs to process in a single run. Each repository contributes at most one PR; this setting caps the total. |
 | `MAX_FAILED_CHECK_RERUNS` | *(required)* | How many times a failed GitHub Actions workflow may be retried before the PR is abandoned. |
-| `CHECK_POLL_INTERVAL_MINUTES` | *(required)* | Legacy setting kept for backwards compatibility; no longer drives active polling. |
 | `AUTO_APPROVE` | *(required)* | `true` or `false`. When `true`, approves a PR that is blocked solely by review requirements. |
 | `AUTO_MERGE` | *(required)* | `true` or `false`. When `true`, merges the PR once it is ready. |
 | `MERGE_STRATEGY` | *(required)* | Preferred merge method: `rebase`, `squash`, or `merge`. Falls back to a supported method if the repository does not allow the configured one. |
+| `AUDIT_LOG_FILE` | *(disabled)* | Path to a JSONL file where each processed PR is appended as a structured record. Each line contains `timestamp`, `run_id`, `repo`, `pr`, `author`, `outcome` (`success`/`failed`/`lock_skipped`), and `duration_seconds`. Leave unset to disable. |
+| `APPROVE_COMMENT` | `"Automatically approved by dependabot-automation"` | Review body posted when `AUTO_APPROVE=true` triggers an automatic approval. |
 | `ACTIVE_CHECK_POLL_SECONDS` | `30` | How often (in seconds) to re-poll checks while they are still running or pending. |
 | `POST_RERUN_POLL_SECONDS` | `15` | How long to wait after triggering a failed-workflow rerun before polling again. |
 
