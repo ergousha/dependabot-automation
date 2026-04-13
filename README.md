@@ -28,10 +28,10 @@ On each run the script executes the following steps:
 4. Picks at most one PR per repository, up to `MAX_OPEN_PRS_PER_RUN` total.
 5. Processes PRs from different repositories in parallel; only one PR per repository runs at a time.
 6. For each selected PR, inspects its mergeability state.
-7. If the branch is behind its base branch, rebases it locally and force-pushes it back.
+7. If the branch is behind or diverged from its base branch, rebases it locally and force-pushes it back before inspecting or rerunning any checks.
 8. Polls GitHub Actions workflow runs and other status checks until all reach a terminal state.
 9. Reruns only GitHub Actions-sourced failures, up to the configured retry limit.
-10. If a PR is blocked by review requirements and `AUTO_APPROVE=true`, approves it using the active `gh` session.
+10. If a PR is blocked by review requirements and `AUTO_APPROVE=true`, approves it using the active `gh` session only when no active approval already exists.
 11. **[AI]** If `AI_ENABLED=true`, classifies the update risk before merging; high-risk PRs are skipped and a comment is posted explaining why.
 12. Merges the PR once all checks pass and the repository merge policy allows it.
 13. Appends a structured JSONL record to `AUDIT_LOG_FILE` if configured.
@@ -144,7 +144,7 @@ See `dependabot-automation.conf.example` for a fully annotated template.
 | `ALLOWED_BOT_USERS` | *(required)* | Bash array of GitHub logins that may trigger automation. Accepts plain logins as well as `app/<name>` or `<name>[bot]` forms. |
 | `MAX_OPEN_PRS_PER_RUN` | *(required)* | Maximum number of PRs to process in a single run. Each repository contributes at most one PR; this setting caps the total. |
 | `MAX_FAILED_CHECK_RERUNS` | *(required)* | How many times a failed GitHub Actions workflow may be retried before the PR is abandoned (or handed to AI triage). |
-| `AUTO_APPROVE` | *(required)* | `true` or `false`. When `true`, approves a PR that is blocked solely by review requirements. |
+| `AUTO_APPROVE` | *(required)* | `true` or `false`. When `true`, approves a PR that is blocked solely by review requirements, but only if the PR does not already have an active approval. |
 | `AUTO_MERGE` | *(required)* | `true` or `false`. When `true`, merges the PR once it is ready. |
 | `MERGE_STRATEGY` | *(required)* | Preferred merge method: `rebase`, `squash`, or `merge`. Falls back to a supported method if the repository does not allow the configured one. |
 

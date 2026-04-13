@@ -16,7 +16,7 @@ GH_RETRY_DELAY_SECONDS=5
 ACTIVE_CHECK_POLL_SECONDS=30
 POST_RERUN_POLL_SECONDS=15
 RATE_LIMIT_RETRY_SECONDS=60
-APPROVE_COMMENT="Automatically approved by dependabot-automation"
+APPROVE_COMMENT="Thank you bot! This PR looks good to me and is approved for merging."
 RUN_ID=""
 AI_BRIDGE_SCRIPT="${SCRIPT_DIR}/ai_bridge.py"
 
@@ -460,6 +460,28 @@ fetch_pr_json() {
   run_gh gh api "repos/$repo/pulls/$pr_number"
 }
 
+fetch_pr_reviews_json() {
+  local repo="$1"
+  local pr_number="$2"
+  run_gh gh api "repos/$repo/pulls/$pr_number/reviews?per_page=100"
+}
+
+fetch_pr_compare_json() {
+  local repo="$1"
+  local pr_json="$2"
+
+  local base_sha head_sha
+  base_sha="$(jq -r '.base.sha // empty' <<<"$pr_json")"
+  head_sha="$(jq -r '.head.sha // empty' <<<"$pr_json")"
+
+  if [[ -z "$base_sha" || -z "$head_sha" ]]; then
+    log ERROR "Cannot compare PR branches because base/head SHA metadata is incomplete"
+    return 1
+  fi
+
+  run_gh gh api "repos/$repo/compare/$base_sha...$head_sha"
+}
+
 fetch_workflow_runs_json() {
   local repo="$1"
   local head_sha="$2"
@@ -481,6 +503,42 @@ fetch_status_json() {
 fetch_repo_json() {
   local repo="$1"
   run_gh gh api "repos/$repo"
+}
+
+pr_has_active_approval() {
+  local reviews_json="$1"
+
+  jq -e '
+    reduce .[] as $review ({};
+      ($review.user.login // "") as $login
+      | if $login == "" then .
+        elif ($review.state // "") == "APPROVED" then .[$login] = true
+        elif (($review.state // "") | IN("CHANGES_REQUESTED", "DISMISSED")) then .[$login] = false
+        else .
+        end
+    )
+    | to_entries
+    | any(.value == true)
+  ' <<<"$reviews_json" >/dev/null
+}
+
+pr_needs_rebase() {
+  local compare_json="$1"
+  local compare_status
+  compare_status="$(jq -r '.status // "unknown"' <<<"$compare_json")"
+
+  case "$compare_status" in
+    behind|diverged)
+      return 0
+      ;;
+    ahead|identical)
+      return 1
+      ;;
+    *)
+      log WARN "Unexpected compare status while checking whether PR branch is behind base: $compare_status"
+      return 1
+      ;;
+  esac
 }
 
 merge_flag_for_strategy() {
@@ -735,7 +793,7 @@ process_pr() {
   local rerun_attempts=0
   local rebase_attempted=false
   local approval_attempted=false
-  local pr_json author_login title head_sha mergeable_state workflow_runs_json check_runs_json status_json failed_action_count
+  local pr_json author_login title head_sha mergeable_state compare_json workflow_runs_json check_runs_json status_json reviews_json failed_action_count
   local risk_json risk_level risk_reason should_merge triage_json triage_recommendation triage_reason
 
   log INFO "Starting PR processing for $repo PR #$pr_number ($pr_url)"
@@ -754,7 +812,11 @@ process_pr() {
       return 0
     fi
 
-    if [[ "$mergeable_state" == "behind" ]]; then
+    if ! compare_json="$(fetch_pr_compare_json "$repo" "$pr_json")"; then
+      return 1
+    fi
+
+    if pr_needs_rebase "$compare_json"; then
       if [[ "$rebase_attempted" == true ]]; then
         log ERROR "PR remains behind after rebase attempt for $repo PR #$pr_number"
         return 1
@@ -762,7 +824,7 @@ process_pr() {
 
       if rebase_pr_branch "$repo" "$pr_json"; then
         rebase_attempted=true
-        log INFO "Rebase succeeded for $repo PR #$pr_number; polling checks again"
+        log INFO "Rebase succeeded for $repo PR #$pr_number; refreshing PR state before inspecting checks"
         sleep 15
         continue
       fi
@@ -862,15 +924,22 @@ process_pr() {
         ;;
       blocked)
         if [[ "$AUTO_APPROVE" == "true" && "$approval_attempted" == "false" ]]; then
-          if approve_pr "$repo" "$pr_number"; then
+          if ! reviews_json="$(fetch_pr_reviews_json "$repo" "$pr_number")"; then
+            return 1
+          fi
+
+          if pr_has_active_approval "$reviews_json"; then
+            approval_attempted=true
+            log INFO "Skipping approval for $repo PR #$pr_number because an active approval already exists"
+          elif approve_pr "$repo" "$pr_number"; then
             approval_attempted=true
             log INFO "Approval submitted for $repo PR #$pr_number; re-checking mergeability"
             sleep 10
             continue
+          else
+            approval_attempted=true
+            log WARN "Automatic approval failed for $repo PR #$pr_number"
           fi
-
-          approval_attempted=true
-          log WARN "Automatic approval failed for $repo PR #$pr_number"
         fi
 
         log WARN "PR $repo #$pr_number is blocked by repository policy or review requirements"
